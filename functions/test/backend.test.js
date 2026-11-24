@@ -102,6 +102,105 @@ function fixture(options = {}) {
 const operationId = 'c0ffcccc-2222-4333-8444-555555555555';
 const payload = { operationId, items: [{ id: 'A', quantity: 1 }], payment: { cashCents: 100000, transferCents: 0, cardBaseCents: 0 } };
 
+test('salidas por fallados y regalos son idempotentes, auditadas y no mueven caja', async () => {
+    const { data, api, request } = fixture();
+    data.get('secure_inventory/A').stock = 3;
+    data.set('app_state/main', { products: [{ id: 'A' }] });
+    const movement = { operationId: '01234567-1234-4234-8234-012345678901', id: 'A', quantity: 2, reason: 'defective', note: 'No funciona' };
+    const before = structuredClone(data.get('secure_registers/cash'));
+    const result = await api.recordStockWithdrawal(request('seller', 'seller', movement));
+    assert.equal(result.stock, 1);
+    assert.equal((await api.recordStockWithdrawal(request('seller', 'seller', movement))).caseId, result.caseId);
+    await assert.rejects(api.recordStockWithdrawal(request('seller', 'seller', { ...movement, quantity: 1 })),
+        error => error.code === 'already-exists');
+    assert.equal((await api.listDefectiveStock(request('seller', 'seller'))).length, 1);
+    await assert.rejects(api.deleteInventoryItem(request('admin', 'admin', { id: 'A' })), error => error.code === 'failed-precondition');
+    const gift = { ...movement, operationId: '01234567-1234-4234-8234-012345678902', quantity: 1, reason: 'gift', note: 'Sorteo' };
+    await api.recordStockWithdrawal(request('admin', 'admin', gift));
+    assert.equal(data.get('secure_inventory/A').stock, 0);
+    assert.equal(data.get('secure_inventory/A').active, false);
+    assert.equal((await api.listDefectiveStock(request('seller', 'seller'))).length, 1);
+    assert.deepEqual(data.get('secure_registers/cash'), before);
+    assert.equal([...data.keys()].filter(key => key.startsWith('secure_cash_movements/')).length, 0);
+    assert.equal([...data.keys()].filter(key => key.startsWith('secure_inventory_audit/')).length, 2);
+    const resolve = { operationId: '01234567-1234-4234-8234-012345678903', caseId: result.caseId, resolution: 'restore', note: 'Reparado' };
+    await api.resolveDefectiveStock(request('seller', 'seller', resolve));
+    await api.resolveDefectiveStock(request('seller', 'seller', resolve));
+    assert.equal(data.get('secure_inventory/A').stock, 2);
+    assert.equal(data.get('secure_inventory/A').active, true);
+    assert.equal((await api.listDefectiveStock(request('seller', 'seller'))).length, 0);
+    assert.deepEqual(data.get('secure_registers/cash'), before);
+    await assert.rejects(api.resolveDefectiveStock(request('admin', 'admin', {
+        ...resolve, operationId: '01234567-1234-4234-8234-012345678904'
+    })), error => error.code === 'failed-precondition');
+});
+
+test('salidas simultáneas respetan el stock y no admiten teléfonos ni usuarios sin permisos', async () => {
+    const { data, api, request } = fixture();
+    const movement = { operationId: '01234567-1234-4234-8234-012345678905', id: 'A', quantity: 1, reason: 'gift', note: 'Sorteo' };
+    const results = await Promise.allSettled([
+        api.recordStockWithdrawal(request('seller', 'seller', movement)),
+        api.recordStockWithdrawal(request('admin', 'admin', { ...movement, operationId: '01234567-1234-4234-8234-012345678906' }))
+    ]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(data.get('secure_inventory/A').stock, 0);
+    data.set('secure_inventory/P', { active: true, name: 'Teléfono', type: 'phone', stock: 1, priceCents: 100 });
+    await assert.rejects(api.recordStockWithdrawal(request('seller', 'seller', { ...movement, id: 'P', operationId: '01234567-1234-4234-8234-012345678907' })),
+        error => error.code === 'failed-precondition');
+    await assert.rejects(api.recordStockWithdrawal(request('seller', 'admin', { ...movement, id: 'P' })),
+        error => error.code === 'permission-denied');
+    assert.equal(data.get('secure_inventory/P').stock, 1);
+});
+
+test('una edición desactualizada no sobrescribe la salida de stock', async () => {
+    const { data, api, request } = fixture();
+    await api.recordStockWithdrawal(request('seller', 'seller', {
+        operationId: '01234567-1234-4234-8234-012345678930', id: 'A', quantity: 1, reason: 'gift', note: 'Sorteo'
+    }));
+    const edit = { id: 'A', name: 'Cable', type: 'acc', active: true, stock: 1, expectedStock: 1, priceCents: 100000 };
+    await assert.rejects(api.saveInventoryItem(request('admin', 'admin', edit)), error => error.code === 'failed-precondition');
+    assert.equal(data.get('secure_inventory/A').stock, 0);
+    await api.saveInventoryItem(request('admin', 'admin', { ...edit, expectedStock: 0 }));
+    assert.equal(data.get('secure_inventory/A').stock, 1);
+});
+
+test('la apertura rechaza saldos anteriores desactualizados sin abrir ninguna caja', async () => {
+    const { data, api, request } = fixture();
+    data.set('secure_registers/cash', { open: false, balanceCents: 500, openingCents: 0 });
+    const open = {
+        openingCentsByMedium: { cash: 100, transfer: 0, card: 0 },
+        expectedBalancesCentsByMedium: { cash: 100, transfer: 0, card: 0 }
+    };
+    await assert.rejects(api.openAllRegisters(request('admin', 'admin', open)), error => error.code === 'failed-precondition');
+    assert.equal(data.get('secure_registers/cash').open, false);
+    assert.equal(data.has('secure_registers/card'), false);
+    open.expectedBalancesCentsByMedium.cash = 500;
+    await api.openAllRegisters(request('admin', 'admin', open));
+    assert.equal(data.get('secure_registers/cash').balanceCents, 100);
+});
+
+test('una devolución puede apartar un accesorio fallado y después darlo de baja sin mover caja', async () => {
+    const { data, api, request } = fixture();
+    const sale = await api.recordSale(request('seller', 'seller', payload));
+    const create = { operationId: '01234567-1234-4234-8234-012345678908', ticketId: sale.ticketId,
+        customerName: 'Ana', reason: 'Falla', items: [{ id: 'A', quantity: 1, restock: false, defective: true }] };
+    const credit = await api.createReturnCreditWithDefectiveStock(request('admin', 'admin', create));
+    await api.createReturnCreditWithDefectiveStock(request('admin', 'admin', create));
+    const cases = await api.listDefectiveStock(request('seller', 'seller'));
+    assert.equal(cases.length, 1);
+    assert.equal(cases[0].source, 'return');
+    assert.equal(cases[0].ticketNumber, sale.ticketNumber);
+    assert.equal(data.get('secure_inventory/A').stock, 0);
+    assert.equal(data.get('secure_registers/cash').balanceCents, 100000);
+    assert.equal(data.get(`secure_return_credits/${credit.creditId}`).balanceCents, 100000);
+    await api.resolveDefectiveStock(request('seller', 'seller', {
+        operationId: '01234567-1234-4234-8234-012345678909', caseId: cases[0].caseId, resolution: 'discard', note: 'Sin reparación'
+    }));
+    assert.equal(data.get('secure_inventory/A').stock, 0);
+    assert.equal(data.get('secure_registers/cash').balanceCents, 100000);
+    assert.equal((await api.listDefectiveStock(request('seller', 'seller'))).length, 0);
+});
+
 test('consulta el vendedor histórico desde el creador de la venta para usuarios autorizados', async () => {
     const { data, api, request } = fixture();
     const ticketId = '01234567-1234-4234-8234-012345678901';

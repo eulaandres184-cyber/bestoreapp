@@ -21,7 +21,29 @@ controlado de los clientes anteriores.
   independiente para cada una. El cierre también es conjunto y registra el
   importe contado y la diferencia por medio. Si el estado quedó parcial, el
   botón único cierra en una transacción todas las cajas que aún estén abiertas;
-  no se permite abrir solo una caja.
+  no se permite abrir solo una caja. Las sesiones de apertura y cierre y los
+  movimientos permanecen en el backend, sin vista de historial en la app.
+  El dashboard muestra una tarjeta por medio y sugiere como saldo inicial
+  editable el último saldo calculado, aunque difiera del conteo del cierre.
+  La app verifica que los saldos anteriores no hayan cambiado antes de abrir;
+  los clientes anteriores que no envían esa comprobación no tienen esta protección.
+  Los saldos de las tarjetas se actualizan al operar, al entrar al dashboard
+  y periódicamente; si falla la consulta se indica que el estado no está
+  disponible. El resumen de ventas del día es orientativo y no es el saldo
+  de caja.
+- `recordStockWithdrawal`, `listDefectiveStock` y `resolveDefectiveStock`:
+  administradores y vendedores pueden registrar salidas de accesorios por
+  fallas o regalos/sorteos con cantidad y detalle. Los fallados quedan
+  apartados, fuera del stock vendible, hasta devolver todas las unidades del
+  registro al stock o darlas de baja; los regalos son bajas definitivas.
+  Ambas acciones conservan auditoría y no generan ventas ni movimientos de
+  caja. Se impide eliminar un producto con fallados pendientes. Los reintentos
+  usan el mismo `operationId`; la app conserva en el navegador la operación
+  incierta hasta confirmar su resultado. No borrar esos datos antes de
+  reintentar. No se incluyen celulares ni se reconstruyen movimientos previos.
+  Las ediciones y ajustes de accesorios desde la app comprueban el stock
+  anterior para evitar sobrescribir cambios concurrentes; otros clientes
+  anteriores que no envían `expectedStock` no cuentan con esa protección.
 - `updateDollarRate`: un administrador actualiza atómicamente la cotización y
   los precios en pesos de los celulares en USD del estado anterior y del
   inventario seguro, sin modificar stock ni ventas. Requiere que cada celular
@@ -107,7 +129,13 @@ controlado de los clientes anteriores.
   corriente.
 - Devoluciones con saldo a favor: desde el historial, un administrador
   selecciona accesorios y registra motivo, cliente, cantidades y reposición
-  opcional. `createReturnCredit` registra el saldo por el precio base vendido,
+  opcional o los aparta como fallados para su seguimiento en inventario.
+  Registrar la devolución sigue requiriendo permisos de administrador; luego
+  un administrador o vendedor puede resolver los fallados. La app usa
+  `createReturnCreditWithDefectiveStock` cuando hay fallados, para evitar que
+  un backend anterior registre la devolución sin apartarlos. Las funciones
+  deben desplegarse antes que el Hosting actualizado. `createReturnCredit`
+  registra el saldo por el precio base vendido,
   sin modificar las cajas, y guarda la fecha y hora del servidor. Se solicita
   nombre si la venta era a consumidor final. El dashboard muestra pendientes,
   resueltas e historial; calcula avisos a las 48 horas y cada 48 horas

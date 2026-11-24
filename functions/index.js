@@ -297,6 +297,8 @@ exports.saveInventoryItem = guarded(async request => {
     assert(data.type === 'acc' || data.type === 'phone', 'Tipo de artículo inválido.');
     assert(Number.isSafeInteger(data.stock) && data.stock >= 0 && data.stock <= 1000000, 'Stock inválido.');
     assert(data.type !== 'phone' || data.stock <= 1, 'Un celular individual no puede tener más de una unidad.');
+    assert(data.expectedStock === undefined || (Number.isSafeInteger(data.expectedStock) && data.expectedStock >= 0),
+        'Stock anterior inválido.');
     money(data.priceCents, 'Precio');
     const profileRef = db.doc(`users/${request.auth.uid}`);
     const itemRef = db.collection('secure_inventory').doc(id);
@@ -304,6 +306,10 @@ exports.saveInventoryItem = guarded(async request => {
     return db.runTransaction(async tx => {
         const [profile, item, state] = await Promise.all([tx.get(profileRef), tx.get(itemRef), tx.get(stateRef)]);
         authorize(request, profile, true);
+        if (item.exists && data.expectedStock !== undefined) {
+            assert(item.data().stock === data.expectedStock,
+                'El stock cambió. Actualiza el inventario antes de guardar.', 'failed-precondition');
+        }
         if (data.type === 'phone') {
             const previous = state.exists && Array.isArray(state.data().phones)
                 ? state.data().phones.find(phone => phone.id === id) : null;
@@ -337,13 +343,16 @@ exports.deleteInventoryItem = guarded(async request => {
     const stateRef = db.doc('app_state/main');
     const auditRef = db.collection('secure_inventory_audit').doc();
     return db.runTransaction(async tx => {
-        const [profile, item, state, debts] = await Promise.all([
+        const [profile, item, state, debts, defectiveCases] = await Promise.all([
             tx.get(profileRef), tx.get(itemRef), tx.get(stateRef),
-            tx.get(db.collection('secure_customer_debts').where('itemIds', 'array-contains', id))
+            tx.get(db.collection('secure_customer_debts').where('itemIds', 'array-contains', id)),
+            tx.get(db.collection('secure_defective_stock').where('itemIds', 'array-contains', id))
         ]);
         authorize(request, profile, true);
         assert(!debts.docs.some(debt => debt.data().lockedTotalCents === null),
             'No se puede eliminar un producto con deudas cuyo precio todavía se actualiza.', 'failed-precondition');
+        assert(!defectiveCases.docs.some(entry => entry.data().status === 'pending'),
+            'No se puede eliminar un producto con unidades falladas pendientes.', 'failed-precondition');
         assert(item.exists && item.data().type === 'acc', 'No se encontró el producto en el inventario.', 'not-found');
         assert(state.exists && Array.isArray(state.data().products), 'El inventario del historial no es válido.', 'failed-precondition');
         const products = state.data().products.filter(product => product.id !== id);
@@ -355,6 +364,102 @@ exports.deleteInventoryItem = guarded(async request => {
             createdBy: request.auth.uid, createdAt: FieldValue.serverTimestamp()
         });
         return { id };
+    });
+});
+
+exports.recordStockWithdrawal = guarded(async request => {
+    const data = request.data || {};
+    const operationId = requestId(data.operationId);
+    const [{ id, quantity }] = normalizeItems([{ id: data.id, quantity: data.quantity }]);
+    assert(['defective', 'gift'].includes(data.reason), 'Selecciona un motivo válido.');
+    const note = typeof data.note === 'string' ? data.note.trim() : '';
+    assert(note.length > 0 && note.length <= 500, 'Indica el detalle del movimiento.');
+    const hash = fingerprint({ id, quantity, reason: data.reason, note });
+    const itemRef = db.doc(`secure_inventory/${id}`);
+    const opRef = db.doc(`secure_stock_operations/${request.auth.uid}_${operationId}`);
+    const caseRef = db.collection('secure_defective_stock').doc(randomUUID());
+    return db.runTransaction(async tx => {
+        const [profile, item, operation] = await Promise.all([
+            tx.get(db.doc(`users/${request.auth.uid}`)), tx.get(itemRef), tx.get(opRef)
+        ]);
+        authorize(request, profile);
+        if (operation.exists) {
+            assert(operation.data().fingerprint === hash, 'El identificador ya corresponde a otra operación.', 'already-exists');
+            return operation.data().result;
+        }
+        assert(item.exists && item.data().type === 'acc' && item.data().active === true &&
+            Number.isSafeInteger(item.data().stock) && item.data().stock >= quantity,
+        'El producto no está disponible o no tiene stock suficiente.', 'failed-precondition');
+        const product = item.data();
+        const stock = product.stock - quantity;
+        const result = { id, quantity, stock, reason: data.reason, caseId: data.reason === 'defective' ? caseRef.id : null };
+        tx.update(itemRef, { stock, active: stock > 0 });
+        tx.create(db.collection('secure_inventory_audit').doc(), {
+            itemId: id, before: product, after: { ...product, stock, active: stock > 0 },
+            reason: data.reason, note, operationId, createdBy: request.auth.uid, createdAt: FieldValue.serverTimestamp()
+        });
+        if (data.reason === 'defective') {
+            tx.create(caseRef, {
+                itemId: id, itemIds: [id], name: product.name, quantity, note, source: 'stock',
+                status: 'pending', createdBy: request.auth.uid, createdAt: FieldValue.serverTimestamp()
+            });
+        }
+        tx.create(opRef, { fingerprint: hash, result, createdAt: FieldValue.serverTimestamp() });
+        return result;
+    });
+});
+
+exports.listDefectiveStock = guarded(async request => {
+    const profile = await db.doc(`users/${request.auth.uid}`).get();
+    authorize(request, profile);
+    const snapshot = await db.collection('secure_defective_stock').get();
+    return snapshot.docs.filter(entry => entry.data().status === 'pending').map(entry => {
+        const item = entry.data();
+        return { caseId: entry.id, itemId: item.itemId, name: item.name, quantity: item.quantity,
+            note: item.note, source: item.source, ticketNumber: item.ticketNumber || null };
+    });
+});
+
+exports.resolveDefectiveStock = guarded(async request => {
+    const data = request.data || {};
+    const operationId = requestId(data.operationId);
+    const caseId = requestId(data.caseId);
+    assert(['restore', 'discard'].includes(data.resolution), 'Selecciona un destino válido.');
+    const note = typeof data.note === 'string' ? data.note.trim() : '';
+    assert(note.length > 0 && note.length <= 500, 'Indica el detalle de la resolución.');
+    const hash = fingerprint({ caseId, resolution: data.resolution, note });
+    const caseRef = db.doc(`secure_defective_stock/${caseId}`);
+    const opRef = db.doc(`secure_stock_operations/${request.auth.uid}_${operationId}`);
+    return db.runTransaction(async tx => {
+        const [profile, entry, operation] = await Promise.all([
+            tx.get(db.doc(`users/${request.auth.uid}`)), tx.get(caseRef), tx.get(opRef)
+        ]);
+        authorize(request, profile);
+        if (operation.exists) {
+            assert(operation.data().fingerprint === hash, 'El identificador ya corresponde a otra operación.', 'already-exists');
+            return operation.data().result;
+        }
+        assert(entry.exists && entry.data().status === 'pending', 'El producto fallado ya fue resuelto o no existe.', 'failed-precondition');
+        const defective = entry.data();
+        const [{ id, quantity }] = normalizeItems([{ id: defective.itemId, quantity: defective.quantity }]);
+        const itemRef = db.doc(`secure_inventory/${id}`);
+        const item = await tx.get(itemRef);
+        assert(item.exists && item.data().type === 'acc', 'El producto ya no existe en el inventario.', 'failed-precondition');
+        const product = item.data();
+        assert(Number.isSafeInteger(product.stock) && product.stock >= 0 &&
+            (data.resolution !== 'restore' || product.stock + quantity <= 1000000),
+        'El stock del producto es inválido.', 'failed-precondition');
+        const stock = product.stock + (data.resolution === 'restore' ? quantity : 0);
+        if (data.resolution === 'restore') tx.update(itemRef, { stock, active: true });
+        tx.update(caseRef, { status: data.resolution === 'restore' ? 'restored' : 'discarded',
+            resolutionNote: note, resolvedBy: request.auth.uid, resolvedAt: FieldValue.serverTimestamp() });
+        tx.create(db.collection('secure_inventory_audit').doc(), {
+            itemId: id, before: product, after: data.resolution === 'restore' ? { ...product, stock, active: true } : product,
+            reason: data.resolution, note, caseId, operationId, createdBy: request.auth.uid, createdAt: FieldValue.serverTimestamp()
+        });
+        const result = { caseId, id, stock, resolution: data.resolution };
+        tx.create(opRef, { fingerprint: hash, result, createdAt: FieldValue.serverTimestamp() });
+        return result;
     });
 });
 
@@ -450,8 +555,13 @@ exports.recordCustomerDebtPayment = guarded(async request => {
 
 exports.openAllRegisters = guarded(async request => {
     const openingCents = request.data?.openingCentsByMedium;
+    const expectedBalances = request.data?.expectedBalancesCentsByMedium;
     assert(openingCents && typeof openingCents === 'object', 'Indica el saldo inicial de las tres cajas.');
     registers.forEach(medium => money(openingCents[medium], `Saldo inicial de ${medium}`));
+    if (expectedBalances !== undefined) {
+        assert(expectedBalances && typeof expectedBalances === 'object', 'Saldos anteriores inválidos.');
+        registers.forEach(medium => money(expectedBalances[medium], `Saldo anterior de ${medium}`));
+    }
     const registerRefs = registers.map(medium => db.doc(`secure_registers/${medium}`));
     const profileRef = db.doc(`users/${request.auth.uid}`);
     return db.runTransaction(async tx => {
@@ -461,6 +571,13 @@ exports.openAllRegisters = guarded(async request => {
         authorize(request, profile, true);
         assert(snapshots.every(snapshot => !snapshot.exists || snapshot.data().open !== true),
             'Las tres cajas deben estar cerradas para abrirlas juntas.', 'failed-precondition');
+        if (expectedBalances !== undefined) {
+            snapshots.forEach((snapshot, index) => {
+                const balance = snapshot.exists ? money(snapshot.data().balanceCents, `Saldo de ${registers[index]}`) : 0;
+                assert(balance === expectedBalances[registers[index]],
+                    'El saldo de las cajas cambió. Actualiza la gestión antes de abrirlas.', 'failed-precondition');
+            });
+        }
         const sessionIds = {};
         registers.forEach((medium, index) => {
             const sessionId = randomUUID();
@@ -1150,13 +1267,18 @@ exports.getReturnableSale = guarded(async request => {
     return { ticketId, ticketNumber: sale.ticketNumber, customerName: sale.customerName, items };
 });
 
-exports.createReturnCredit = guarded(async request => {
+async function createReturnCredit(request) {
     const data = request.data || {};
     const operationId = requestId(data.operationId);
     const ticketId = requestId(data.ticketId);
     const items = normalizeItems(data.items);
     assert(data.items.every(item => typeof item.restock === 'boolean'), 'Indica si cada artículo vuelve al stock.');
-    const returns = items.map((item, index) => ({ ...item, restock: data.items[index].restock }));
+    assert(data.items.every(item => item.defective === undefined || typeof item.defective === 'boolean'),
+        'Estado del artículo devuelto inválido.');
+    assert(data.items.every(item => !item.defective || !item.restock), 'Un artículo fallado no puede reponerse al stock.');
+    const returns = items.map((item, index) => ({
+        ...item, restock: data.items[index].restock, ...(data.items[index].defective ? { defective: true } : {})
+    }));
     const customerName = typeof data.customerName === 'string' ? data.customerName.trim() : '';
     const reason = typeof data.reason === 'string' ? data.reason.trim() : '';
     assert(customerName && customerName.length <= 120 && customerName.toLowerCase() !== 'consumidor final', 'Indica el nombre del cliente.');
@@ -1197,7 +1319,10 @@ exports.createReturnCredit = guarded(async request => {
                 const stock = inventory[index].data().stock;
                 assert(Number.isSafeInteger(stock) && stock >= 0 && stock + item.quantity <= 1000000, 'No se puede reponer el stock.', 'failed-precondition');
             }
-            return { id: item.id, name: line.name, quantity: item.quantity, unitPriceCents: price, restock: item.restock, exchangedQuantity: 0 };
+            if (item.defective) assert(inventory[index].exists && inventory[index].data().type === 'acc',
+                `No existe ${line.name} para registrar su seguimiento.`, 'failed-precondition');
+            return { id: item.id, name: line.name, quantity: item.quantity, unitPriceCents: price, restock: item.restock,
+                ...(item.defective ? { defective: true } : {}), exchangedQuantity: 0 };
         });
         assert(totalCents > 0, 'El importe de la devolución debe ser mayor que cero.', 'failed-precondition');
         const previous = { cash: 0, transfer: 0, card: 0, ...(sale.refundedSources || {}) };
@@ -1213,6 +1338,11 @@ exports.createReturnCredit = guarded(async request => {
         assert(remaining === 0, 'La devolución supera el importe pagado.', 'failed-precondition');
         returns.forEach((item, index) => {
             if (item.restock) tx.update(refs[index], { stock: inventory[index].data().stock + item.quantity, active: true });
+            if (item.defective) tx.create(db.collection('secure_defective_stock').doc(randomUUID()), {
+                itemId: item.id, itemIds: [item.id], name: lines[index].name, quantity: item.quantity,
+                note: reason, source: 'return', ticketId, ticketNumber: sale.ticketNumber,
+                status: 'pending', createdBy: request.auth.uid, createdAt: FieldValue.serverTimestamp()
+            });
         });
         tx.update(saleRef, { returnedQuantities: returned, refundedSources: refunded });
         const result = { creditId: creditRef.id, ticketId, totalCents };
@@ -1223,6 +1353,13 @@ exports.createReturnCredit = guarded(async request => {
         tx.create(opRef, { fingerprint: hash, result, createdAt: FieldValue.serverTimestamp() });
         return result;
     });
+}
+
+exports.createReturnCredit = guarded(createReturnCredit);
+exports.createReturnCreditWithDefectiveStock = guarded(async request => {
+    assert(Array.isArray(request.data?.items) && request.data.items.some(item => item.defective === true),
+        'Selecciona al menos un artículo fallado.');
+    return createReturnCredit(request);
 });
 
 exports.listReturnCredits = guarded(async request => {

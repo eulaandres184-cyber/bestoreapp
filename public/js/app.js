@@ -146,6 +146,8 @@ let IPHONE_TRADE_IN_RATES = [];
             card: { open: false, balanceCents: 0, openingCents: 0 }
         };
         let secureRegistersLoaded = false;
+        let secureRegistersRequest = 0;
+        let registerManagerReady = false;
         let salesSummaryRequest = 0;
         let customerDebtsRequest = 0;
         let customerDebtPaymentInProgress = false;
@@ -323,6 +325,7 @@ let IPHONE_TRADE_IN_RATES = [];
             salesSummaryTimer = setInterval(() => {
                 if (!document.getElementById('view-dashboard').classList.contains('hidden')) {
                     refreshSalesSummary();
+                    refreshSecureRegisters().catch(error => console.error('No se pudo actualizar el estado de las cajas:', error));
                     if (!document.activeElement?.closest?.('#customerDebtsList form')) refreshCustomerDebts();
                     if (!returnResolution) refreshReturnCredits();
                 }
@@ -383,6 +386,9 @@ let IPHONE_TRADE_IN_RATES = [];
 
         async function logoutUser() {
             salesSummaryRequest += 1;
+            secureRegistersRequest += 1;
+            secureRegistersLoaded = false;
+            stockManagementRequest += 1;
             if (salesSummaryTimer) clearInterval(salesSummaryTimer);
             salesSummaryTimer = null;
             await firebase.auth().signOut();
@@ -655,10 +661,13 @@ let IPHONE_TRADE_IN_RATES = [];
             if (tabId === 'dashboard') {
                 renderDashboard();
                 refreshSalesSummary();
+                refreshSecureRegisters().catch(error => console.error('No se pudo actualizar el estado de las cajas:', error));
                 refreshCustomerDebts();
                 refreshReturnCredits();
             } else if (tabId === 'pos') {
                 renderPOSItemsGrid();
+            } else if (tabId === 'inventory-acc') {
+                refreshStockManagement();
             } else if (tabId === 'categories') {
                 renderCategoriesPage();
             } else if (tabId === 'clients') {
@@ -773,13 +782,19 @@ let IPHONE_TRADE_IN_RATES = [];
                 const knownName = result.customerName && result.customerName.toLowerCase() !== 'consumidor final' ? result.customerName : '';
                 panel.innerHTML = `<form onsubmit="submitReturnEntry(event)" class="space-y-2">
                     <h4 class="font-bold">Registrar devolución · Ticket #${result.ticketNumber}</h4>
-                    <p>Selecciona cantidades y si cada artículo vuelve al stock. Los celulares no se pueden devolver.</p>
+                    <p>Selecciona cantidades y el destino de cada artículo. Los celulares no se pueden devolver.</p>
                     <input name="customer" required maxlength="120" value="${escapeSupplierHtml(knownName)}" placeholder="Nombre del cliente" aria-label="Nombre del cliente" class="p-2 border rounded-lg">
                     <input name="reason" required maxlength="500" placeholder="Motivo de devolución" aria-label="Motivo de devolución" class="p-2 border rounded-lg">
                     <div class="space-y-2">${result.items.map((item, index) => `<div class="flex flex-wrap gap-2 items-center">
                         <span>${escapeSupplierHtml(item.name)} · ${debtMoney(item.unitPriceCents)} · disponibles ${item.available}</span>
                         <input data-return-quantity="${index}" type="number" min="0" max="${item.available}" step="1" value="0" aria-label="Cantidad a devolver" class="w-20 p-2 border rounded-lg">
-                        <label><input data-return-restock="${index}" type="checkbox"> Reponer en stock</label>
+                        <label>Destino
+                            <select data-return-destination="${index}" class="p-2 border rounded-lg">
+                                <option value="other">No reponer</option>
+                                <option value="restock">Reponer en stock</option>
+                                <option value="defective">Apartar como fallado</option>
+                            </select>
+                        </label>
                     </div>`).join('')}</div>
                     <button class="bg-emerald-600 text-white font-bold px-3 py-2 rounded-lg">Registrar saldo a favor</button>
                     <button type="button" onclick="closeReturnEntry()" class="p-2">Cancelar</button>
@@ -802,12 +817,15 @@ let IPHONE_TRADE_IN_RATES = [];
             if (!returnEntrySale || returnOperationInProgress) return;
             const form = event.currentTarget;
             try {
-                const items = returnEntrySale.items.map((item, index) => ({
-                    id: item.id, quantity: Number(form.querySelector(`[data-return-quantity="${index}"]`).value),
-                    restock: form.querySelector(`[data-return-restock="${index}"]`).checked
-                })).filter(item => item.quantity > 0);
+                const items = returnEntrySale.items.map((item, index) => {
+                    const destination = form.querySelector(`[data-return-destination="${index}"]`).value;
+                    return {
+                        id: item.id, quantity: Number(form.querySelector(`[data-return-quantity="${index}"]`).value),
+                        restock: destination === 'restock', ...(destination === 'defective' ? { defective: true } : {})
+                    };
+                }).filter(item => item.quantity > 0);
                 if (!items.length || items.some(item => !Number.isSafeInteger(item.quantity))) throw new Error('Indica cantidades válidas para devolver.');
-                await queueReturnOperation('createReturnCredit', {
+                await queueReturnOperation(items.some(item => item.defective) ? 'createReturnCreditWithDefectiveStock' : 'createReturnCredit', {
                     operationId: createOperationId(), ticketId: returnEntrySale.ticketId, items,
                     customerName: form.elements.customer.value.trim(), reason: form.elements.reason.value.trim()
                 });
@@ -966,7 +984,7 @@ let IPHONE_TRADE_IN_RATES = [];
             try {
                 const key = returnPendingKey();
                 const pending = JSON.parse(localStorage.getItem(key));
-                if (!pending || !['createReturnCredit', 'resolveReturnCredit'].includes(pending.name) ||
+                if (!pending || !['createReturnCredit', 'createReturnCreditWithDefectiveStock', 'resolveReturnCredit'].includes(pending.name) ||
                     !/^[a-f0-9-]{36}$/i.test(pending.payload?.operationId || '')) throw new Error('La operación pendiente es inválida. Contacta a un administrador.');
                 await callSecureFunction(pending.name, pending.payload);
                 localStorage.removeItem(key);
@@ -2101,15 +2119,135 @@ let IPHONE_TRADE_IN_RATES = [];
             localStorage.setItem('bestore_internal_phones', JSON.stringify(PHONES));
         }
 
-        async function refreshSecureRegisters() {
-            const statuses = await callSecureFunction('getRegisterStatus');
-            if (!statuses || !['cash', 'transfer', 'card'].every(medium => statuses[medium] && typeof statuses[medium].open === 'boolean')) {
-                throw new Error('El backend devolvió el estado de cajas inválido.');
+        let stockOperationInProgress = false;
+        let stockManagementRequest = 0;
+
+        function stockPendingKey() {
+            const user = firebase.auth().currentUser;
+            if (!user) throw new Error('La sesión venció. Inicia sesión nuevamente.');
+            return `bestore_stock_operation_${user.uid}`;
+        }
+
+        async function refreshStockManagement() {
+            const status = document.getElementById('stockManagementStatus');
+            const list = document.getElementById('defectiveStockList');
+            const select = document.getElementById('stockWithdrawalItem');
+            if (!status || !list || !select) return;
+            const request = ++stockManagementRequest;
+            try {
+                const pending = localStorage.getItem(stockPendingKey());
+                document.getElementById('retryStockOperation').classList.toggle('hidden', !pending);
+                const [, cases] = await Promise.all([refreshSecureInventory(), callSecureFunction('listDefectiveStock')]);
+                if (request !== stockManagementRequest) return;
+                if (!Array.isArray(cases) || cases.some(entry =>
+                    !/^[a-f0-9-]{36}$/i.test(entry.caseId || '') || typeof entry.name !== 'string' ||
+                    !Number.isSafeInteger(entry.quantity) || entry.quantity < 1 || typeof entry.note !== 'string')) {
+                    throw new Error('El backend devolvió productos fallados inválidos.');
+                }
+                const selected = select.value;
+                select.innerHTML = '<option value="">Seleccionar producto</option>' + PRODUCTS
+                    .filter(item => item.status === 'Activo' && item.stock > 0 && /^[A-Za-z0-9_-]{1,100}$/.test(item.id))
+                    .map(item => `<option value="${escapeSupplierHtml(item.id)}">${escapeSupplierHtml(item.title)} · ${item.stock} disponibles</option>`).join('');
+                select.value = selected;
+                status.textContent = `${cases.length} registro(s) de productos fallados pendientes.${pending ? ' Hay un movimiento pendiente de confirmación; reinténtalo antes de registrar otro.' : ''}`;
+                list.innerHTML = cases.map(entry => `<form onsubmit="submitDefectiveResolution(event, '${entry.caseId}')" class="border rounded-xl p-3 space-y-2 text-xs">
+                    <p class="font-bold">${escapeSupplierHtml(entry.name)} · ${entry.quantity} unidad(es)</p>
+                    <p class="text-slate-500">${entry.source === 'return' ? `Devolución · Ticket #${escapeSupplierHtml(String(entry.ticketNumber || ''))}` : 'Apartado desde stock'} · ${escapeSupplierHtml(entry.note)}</p>
+                    <label>Resolución <input name="note" required maxlength="500" placeholder="Detalle de la resolución" class="p-2 border rounded-lg"></label>
+                    <button name="resolution" value="restore" ${pending ? 'disabled' : ''} class="bg-emerald-600 text-white font-bold px-3 py-2 rounded-lg disabled:opacity-50">Reponer en stock</button>
+                    <button name="resolution" value="discard" ${pending ? 'disabled' : ''} class="bg-slate-800 text-white font-bold px-3 py-2 rounded-lg disabled:opacity-50">Dar de baja</button>
+                </form>`).join('');
+                renderAccTable();
+                renderDashboard();
+                renderPOSItemsGrid();
+            } catch (error) {
+                if (request !== stockManagementRequest) return;
+                console.error('No se pudo consultar la gestión de stock:', error);
+                status.textContent = error.message || 'No se pudo consultar la gestión de stock.';
+                list.innerHTML = '';
             }
-            secureRegisters = statuses;
-            secureRegistersLoaded = true;
-            renderSecureRegisterStatus();
-            renderCashRegister();
+        }
+
+        async function submitStockWithdrawal(event) {
+            event.preventDefault();
+            const form = event.currentTarget;
+            await queueStockOperation('recordStockWithdrawal', {
+                operationId: createOperationId(), id: form.elements.productId.value,
+                quantity: Number(form.elements.quantity.value), reason: form.elements.reason.value, note: form.elements.note.value.trim()
+            });
+        }
+
+        async function submitDefectiveResolution(event, caseId) {
+            event.preventDefault();
+            await queueStockOperation('resolveDefectiveStock', {
+                operationId: createOperationId(), caseId, resolution: event.submitter?.value,
+                note: event.currentTarget.elements.note.value.trim()
+            });
+        }
+
+        async function queueStockOperation(name, payload) {
+            if (stockOperationInProgress) return;
+            try {
+                const key = stockPendingKey();
+                if (localStorage.getItem(key)) throw new Error('Hay un movimiento pendiente. Reinténtalo antes de registrar otro.');
+                localStorage.setItem(key, JSON.stringify({ name, payload }));
+                await retryStockOperation();
+            } catch (error) {
+                console.error('No se pudo preparar el movimiento de stock:', error);
+                showToast(error.message || 'No se pudo preparar el movimiento de stock.');
+            }
+        }
+
+        async function retryStockOperation() {
+            if (stockOperationInProgress) return;
+            stockOperationInProgress = true;
+            try {
+                const key = stockPendingKey();
+                const pending = JSON.parse(localStorage.getItem(key));
+                if (!pending || !['recordStockWithdrawal', 'resolveDefectiveStock'].includes(pending.name) ||
+                    !/^[a-f0-9-]{36}$/i.test(pending.payload?.operationId || '')) {
+                    throw new Error('El movimiento pendiente es inválido. Contacta a un administrador.');
+                }
+                await callSecureFunction(pending.name, pending.payload);
+                localStorage.removeItem(key);
+                document.getElementById('stockWithdrawalForm').reset();
+                showToast('Movimiento de stock registrado sin modificar las cajas.');
+            } catch (error) {
+                console.error('No se pudo confirmar el movimiento de stock:', error);
+                const code = String(error.code || '').replace(/^functions\//, '');
+                if (['failed-precondition', 'invalid-argument', 'not-found', 'permission-denied'].includes(code)) {
+                    localStorage.removeItem(stockPendingKey());
+                }
+                showToast(error.message || 'No se confirmó el movimiento. Reinténtalo desde inventario.');
+            } finally {
+                stockOperationInProgress = false;
+                await refreshStockManagement();
+            }
+        }
+
+        async function refreshSecureRegisters() {
+            const request = ++secureRegistersRequest;
+            try {
+                const statuses = await callSecureFunction('getRegisterStatus');
+                if (!statuses || !['cash', 'transfer', 'card'].every(medium =>
+                    statuses[medium] && typeof statuses[medium].open === 'boolean' &&
+                    Number.isSafeInteger(statuses[medium].balanceCents) && statuses[medium].balanceCents >= 0 &&
+                    Number.isSafeInteger(statuses[medium].openingCents) && statuses[medium].openingCents >= 0)) {
+                    throw new Error('El backend devolvió el estado de cajas inválido.');
+                }
+                if (request !== secureRegistersRequest) return false;
+                secureRegisters = statuses;
+                secureRegistersLoaded = true;
+                renderSecureRegisterStatus();
+                renderCashRegister();
+                return true;
+            } catch (error) {
+                if (request === secureRegistersRequest) {
+                    secureRegistersLoaded = false;
+                    renderSecureRegisterStatus();
+                }
+                throw error;
+            }
         }
 
         function renderSecureRegisterStatus() {
@@ -2117,9 +2255,12 @@ let IPHONE_TRADE_IN_RATES = [];
             Object.entries(labels).forEach(([medium, elementId]) => {
                 const register = secureRegisters[medium];
                 const status = document.getElementById(elementId);
-                status.textContent = register.open
+                const text = !secureRegistersLoaded ? 'Estado sin consultar' : register.open
                     ? `Abierta · Saldo $${(register.balanceCents / 100).toLocaleString('es-AR')}`
-                    : 'Caja cerrada';
+                    : `Cerrada · Último saldo calculado $${(register.balanceCents / 100).toLocaleString('es-AR')}`;
+                status.textContent = text;
+                const cardStatus = document.getElementById(`${medium}RegisterCardStatus`);
+                if (cardStatus) cardStatus.textContent = text;
             });
             const states = Object.values(secureRegisters).map(register => register.open);
             const allOpen = states.every(Boolean);
@@ -2129,8 +2270,8 @@ let IPHONE_TRADE_IN_RATES = [];
             const closeButton = document.getElementById('closeAllRegistersButton');
             const actionStatus = document.getElementById('allRegistersActionStatus');
             if (!openButton || !closeButton || !actionStatus) return;
-            openButton.disabled = !secureRegistersLoaded || !isAdmin() || !allClosed;
-            closeButton.disabled = !secureRegistersLoaded || !isAdmin() || !anyOpen;
+            openButton.disabled = !secureRegistersLoaded || !registerManagerReady || !isAdmin() || !allClosed;
+            closeButton.disabled = !secureRegistersLoaded || !registerManagerReady || !isAdmin() || !anyOpen;
             actionStatus.textContent = !secureRegistersLoaded
                 ? 'Consultando estado de las cajas…'
                 : allOpen
@@ -2140,18 +2281,49 @@ let IPHONE_TRADE_IN_RATES = [];
                         : 'Estado parcial: “Cerrar las 3 cajas” cerrará en una sola operación todas las cajas que sigan abiertas.';
         }
 
+        async function openRegisterManager() {
+            const panel = document.getElementById('registerManager');
+            panel.classList.remove('hidden');
+            const inputs = { cash: 'openingCashInput', transfer: 'openingTransferInput', card: 'openingCardInput' };
+            const countedInputs = ['countedCashInput', 'countedTransferInput', 'countedCardInput'];
+            registerManagerReady = false;
+            secureRegistersLoaded = false;
+            renderSecureRegisterStatus();
+            Object.values(inputs).forEach(id => { document.getElementById(id).disabled = true; });
+            countedInputs.forEach(id => { document.getElementById(id).value = ''; });
+            try {
+                if (!(await refreshSecureRegisters())) throw new Error('El estado de las cajas cambió. Vuelve a abrir la gestión.');
+                Object.entries(inputs).forEach(([medium, id]) => {
+                    if (!secureRegisters[medium].open) document.getElementById(id).value = String(secureRegisters[medium].balanceCents / 100);
+                });
+                registerManagerReady = true;
+                renderSecureRegisterStatus();
+            } catch (error) {
+                console.error('No se pudo consultar el estado de las cajas:', error);
+                showToast('No se pudo consultar el estado de las cajas. Intenta nuevamente.');
+            } finally {
+                Object.values(inputs).forEach(id => { document.getElementById(id).disabled = false; });
+            }
+        }
+
+        function closeRegisterManager() {
+            registerManagerReady = false;
+            document.getElementById('registerManager').classList.add('hidden');
+        }
+
         function renderCashRegister() {
             const today = cashRegisterDate();
             const todaySales = SALES.filter(sale => sale.date.includes(today) && sale.status !== 'Anulada' && sale.status !== 'Pendiente de emisión' && sale.paymentMethod !== 'Cuenta corriente');
             const totals = summarizePayments(todaySales);
             renderSecureRegisterStatus();
             document.getElementById('cashRegisterSummary').innerHTML = `
+                <p class="text-slate-500">Resumen orientativo de ventas de hoy, sin descontar devoluciones ni incluir cobros de deudas o pagos a proveedores. Para el saldo real, consulta el estado de cada caja.</p>
                 <div class="bg-slate-50 rounded-xl p-3"><span class="block text-slate-500">Efectivo</span><strong class="text-slate-900">$${totals.cash.toLocaleString('es-AR')}</strong></div>
                 <div class="bg-slate-50 rounded-xl p-3"><span class="block text-slate-500">Transferencias</span><strong class="text-slate-900">$${totals.transfer.toLocaleString('es-AR')}</strong></div>
                 <div class="bg-slate-50 rounded-xl p-3"><span class="block text-slate-500">Tarjetas (neto estimado)</span><strong class="text-slate-900">$${totals.card.toLocaleString('es-AR')}</strong></div>
                 ${totals.cardUnknownNet ? `<div class="bg-amber-50 rounded-xl p-3"><span class="block text-amber-700">Tarjetas sin comisiones registradas (bruto)</span><strong class="text-amber-900">$${totals.cardUnknownNet.toLocaleString('es-AR')}</strong></div>` : ''}
                 ${totals.unclassified ? `<div class="bg-amber-50 rounded-xl p-3"><span class="block text-amber-700">Efectivo / transferencia sin discriminar</span><strong class="text-amber-900">$${totals.unclassified.toLocaleString('es-AR')}</strong></div>` : ''}
-                <div class="bg-emerald-50 rounded-xl p-3"><span class="block text-emerald-700">Efectivo en caja segura</span><strong class="text-emerald-800">$${(secureRegisters.cash.balanceCents / 100).toLocaleString('es-AR')}</strong></div>
+                ${secureRegistersLoaded ? `<div class="bg-emerald-50 rounded-xl p-3"><span class="block text-emerald-700">Último saldo de efectivo en caja segura</span><strong class="text-emerald-800">$${(secureRegisters.cash.balanceCents / 100).toLocaleString('es-AR')}</strong></div>` : ''}
             `;
         }
 
@@ -2172,14 +2344,19 @@ let IPHONE_TRADE_IN_RATES = [];
 
         async function openAllSecureRegisters() {
             if (!requireAdmin()) return;
+            if (!secureRegistersLoaded || !registerManagerReady) return showToast('Actualiza la gestión de cajas antes de continuar.');
             const inputIds = { cash: 'openingCashInput', transfer: 'openingTransferInput', card: 'openingCardInput' };
             const openingCentsByMedium = parseRegisterAmounts(inputIds, 'Ingresa un saldo inicial válido para cada caja.');
             if (!openingCentsByMedium) return;
             try {
-                await callSecureFunction('openAllRegisters', { openingCentsByMedium });
+                const expectedBalancesCentsByMedium = Object.fromEntries(
+                    Object.entries(secureRegisters).map(([medium, register]) => [medium, register.balanceCents])
+                );
+                await callSecureFunction('openAllRegisters', { openingCentsByMedium, expectedBalancesCentsByMedium });
                 try {
-                    await refreshSecureRegisters();
+                    if (!(await refreshSecureRegisters())) throw new Error('El estado de las cajas cambió durante la consulta.');
                 } catch (error) {
+                    registerManagerReady = false;
                     console.error('Las cajas se abrieron, pero no se pudo refrescar su estado:', error);
                     renderCashRegister();
                     showToast('Las tres cajas se abrieron, pero no se pudo refrescar el saldo.');
@@ -2189,6 +2366,7 @@ let IPHONE_TRADE_IN_RATES = [];
                 showToast('Las tres cajas se abrieron correctamente.');
             } catch (error) {
                 console.error('No se pudieron abrir las tres cajas:', error);
+                registerManagerReady = false;
                 try {
                     await refreshSecureRegisters();
                 } catch (refreshError) {
@@ -2201,6 +2379,7 @@ let IPHONE_TRADE_IN_RATES = [];
 
         async function closeAllSecureRegisters() {
             if (!requireAdmin()) return;
+            if (!secureRegistersLoaded || !registerManagerReady) return showToast('Actualiza la gestión de cajas antes de continuar.');
             const inputIds = { cash: 'countedCashInput', transfer: 'countedTransferInput', card: 'countedCardInput' };
             const openMediums = Object.keys(inputIds).filter(medium => secureRegisters[medium]?.open);
             const countedCentsByMedium = parseRegisterAmounts(
@@ -2212,13 +2391,18 @@ let IPHONE_TRADE_IN_RATES = [];
             try {
                 const result = await callSecureFunction('closeAllRegisters', { countedCentsByMedium });
                 try {
-                    await refreshSecureRegisters();
+                    if (!(await refreshSecureRegisters())) throw new Error('El estado de las cajas cambió durante la consulta.');
                 } catch (error) {
+                    registerManagerReady = false;
                     console.error('Las cajas se cerraron, pero no se pudo refrescar su estado:', error);
                     renderCashRegister();
                     showToast('Las tres cajas se cerraron, pero no se pudo refrescar el estado.');
                     return;
                 }
+                const openingInputs = { cash: 'openingCashInput', transfer: 'openingTransferInput', card: 'openingCardInput' };
+                Object.entries(openingInputs).forEach(([medium, id]) => {
+                    if (!secureRegisters[medium].open) document.getElementById(id).value = String(secureRegisters[medium].balanceCents / 100);
+                });
                 renderCashRegister();
                 const differences = Object.entries(result.differences)
                     .map(([medium, cents]) => `${medium}: $${(cents / 100).toLocaleString('es-AR')}`)
@@ -2226,6 +2410,7 @@ let IPHONE_TRADE_IN_RATES = [];
                 showToast(`Cajas cerradas: ${result.closedMedia.join(', ')}. Diferencias: ${differences}`);
             } catch (error) {
                 console.error('No se pudieron cerrar las tres cajas:', error);
+                registerManagerReady = false;
                 try {
                     await refreshSecureRegisters();
                 } catch (refreshError) {
@@ -3579,8 +3764,11 @@ let IPHONE_TRADE_IN_RATES = [];
         }
 
         /* MODAL CRUD OPERATIONS FOR ACCESSORIES */
+        let productEditingStock = null;
+
         function openProductModal() {
             if (!requireAdmin()) return;
+            productEditingStock = null;
             hideProductFeedback();
             document.getElementById('productForm').reset();
             document.getElementById('prodId').value = '';
@@ -3662,6 +3850,7 @@ let IPHONE_TRADE_IN_RATES = [];
                     type: 'acc',
                     active: status !== 'Anulado',
                     stock,
+                    ...(isUpdate ? { expectedStock: productEditingStock ?? PRODUCTS[existingIndex].stock } : {}),
                     priceCents: Math.round(price * 100)
                 });
                 if (isUpdate) {
@@ -3712,6 +3901,7 @@ let IPHONE_TRADE_IN_RATES = [];
             const p = PRODUCTS.find(item => item.id === id);
             if (!p) return;
 
+            productEditingStock = p.stock;
             hideProductFeedback();
             document.getElementById('prodId').value = p.id;
             document.getElementById('prodTitle').value = p.title;
@@ -3747,6 +3937,7 @@ let IPHONE_TRADE_IN_RATES = [];
                     type: 'acc',
                     active: nextStatus === 'Activo',
                     stock: product.stock,
+                    expectedStock: product.stock,
                     priceCents: Math.round(product.price * 100)
                 });
                 product.status = nextStatus;
@@ -3774,6 +3965,7 @@ let IPHONE_TRADE_IN_RATES = [];
                         type: 'acc',
                         active: status !== 'Anulado',
                         stock,
+                        expectedStock: p.stock,
                         priceCents: Math.round(p.price * 100)
                     });
                     p.stock = stock;

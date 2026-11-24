@@ -48,6 +48,52 @@ async function main() {
         return result.result;
     };
 
+    async function checkStockOperations() {
+        await db.doc('secure_inventory/ACC-3').set({ id: 'ACC-3', name: 'Cargador', type: 'acc', active: true, stock: 3, priceCents: 10000 });
+        await callable('openAllRegisters', { openingCentsByMedium: { cash: 50000, transfer: 0, card: 0 } });
+        const withdrawal = { operationId: '01234567-1234-4234-8234-012345678920',
+            id: 'ACC-3', quantity: 1, reason: 'defective', note: 'Falla' };
+        const defective = await callable('recordStockWithdrawal', withdrawal);
+        assert.equal((await callable('recordStockWithdrawal', withdrawal)).caseId, defective.caseId);
+        await callable('recordStockWithdrawal', { ...withdrawal, operationId: '01234567-1234-4234-8234-012345678921',
+            reason: 'gift', note: 'Sorteo' });
+        await assert.rejects(callable('saveInventoryItem', {
+            id: 'ACC-3', name: 'Cargador', type: 'acc', active: true, stock: 3, expectedStock: 3, priceCents: 10000
+        }), /stock cambió/);
+        assert.equal((await callable('listDefectiveStock', {})).length, 1);
+        await callable('resolveDefectiveStock', { operationId: '01234567-1234-4234-8234-012345678922',
+            caseId: defective.caseId, resolution: 'restore', note: 'Reparado' });
+        assert.equal((await db.doc('secure_inventory/ACC-3').get()).data().stock, 2);
+        const sale = await callable('recordSale', {
+            operationId: '01234567-1234-4234-8234-012345678923', items: [{ id: 'ACC-3', quantity: 1 }],
+            payment: { cashCents: 10000, transferCents: 0, cardBaseCents: 0 }
+        });
+        await callable('createReturnCreditWithDefectiveStock', {
+            operationId: '01234567-1234-4234-8234-012345678924', ticketId: sale.ticketId,
+            customerName: 'Cliente de prueba', reason: 'Falla',
+            items: [{ id: 'ACC-3', quantity: 1, restock: false, defective: true }]
+        });
+        const [returned] = await callable('listDefectiveStock', {});
+        assert.equal(returned.source, 'return');
+        await callable('resolveDefectiveStock', { operationId: '01234567-1234-4234-8234-012345678925',
+            caseId: returned.caseId, resolution: 'discard', note: 'No reparable' });
+        assert.equal((await db.doc('secure_inventory/ACC-3').get()).data().stock, 1);
+        assert.equal((await db.doc('secure_registers/cash').get()).data().balanceCents, 60000);
+        await callable('closeAllRegisters', { countedCentsByMedium: { cash: 59000, transfer: 0, card: 0 } });
+        const status = await callable('getRegisterStatus', {});
+        assert.equal(status.cash.balanceCents, 60000);
+        await assert.rejects(callable('openAllRegisters', {
+            openingCentsByMedium: { cash: 0, transfer: 0, card: 0 },
+            expectedBalancesCentsByMedium: { cash: 0, transfer: 0, card: 0 }
+        }), /saldo de las cajas cambió/);
+        console.log('Emuladores: salidas, fallados, devoluciones y saldos de caja verificados.');
+    }
+
+    if (process.argv.includes('--stock-only')) {
+        await checkStockOperations();
+        return;
+    }
+
     const seller = await post(`${authUrl}:signUp?key=test`, {
         email: 'seller@example.test',
         password,
@@ -210,6 +256,8 @@ async function main() {
     assert.equal((await callable('listReturnCredits', {}))[0].history.length, 1);
     await callable('getSalesSummary', {});
     await callable('closeAllRegisters', { countedCentsByMedium: { cash: 50000, transfer: 0, card: 0 } });
+
+    await checkStockOperations();
 
     await db.doc('app_state/main').update({ products: [
         { id: 'ACC-1', title: 'Cable', stock: 0 }, { id: 'ACC-2', title: 'Funda', stock: 0 }

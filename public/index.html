@@ -269,6 +269,30 @@
                         <span class="w-11 h-11 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center text-lg"><i class="fa-solid fa-arrows-rotate"></i></span>
                     </button>
 
+                    <button type="button" onclick="openRegisterManager()" class="custom-card p-4 flex items-center justify-between text-left hover:border-emerald-300 transition">
+                        <div>
+                            <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Caja</p>
+                            <span class="block text-lg font-extrabold text-slate-900 mt-1">Efectivo</span>
+                            <span id="cashRegisterCardStatus" class="block text-[11px] text-emerald-600 mt-1">Consultando caja…</span>
+                        </div>
+                        <span class="w-11 h-11 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center text-lg"><i class="fa-solid fa-money-bill-wave"></i></span>
+                    </button>
+                    <button type="button" onclick="openRegisterManager()" class="custom-card p-4 flex items-center justify-between text-left hover:border-blue-300 transition">
+                        <div>
+                            <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Caja</p>
+                            <span class="block text-lg font-extrabold text-slate-900 mt-1">Transferencia</span>
+                            <span id="transferRegisterCardStatus" class="block text-[11px] text-blue-600 mt-1">Consultando caja…</span>
+                        </div>
+                        <span class="w-11 h-11 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center text-lg"><i class="fa-solid fa-building-columns"></i></span>
+                    </button>
+                    <button type="button" onclick="openRegisterManager()" class="custom-card p-4 flex items-center justify-between text-left hover:border-purple-300 transition">
+                        <div>
+                            <p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Caja</p>
+                            <span class="block text-lg font-extrabold text-slate-900 mt-1">Tarjeta</span>
+                            <span id="cardRegisterCardStatus" class="block text-[11px] text-purple-600 mt-1">Consultando caja…</span>
+                        </div>
+                        <span class="w-11 h-11 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center text-lg"><i class="fa-solid fa-credit-card"></i></span>
+                    </button>
                 </div>
 
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -300,12 +324,15 @@
                 </div>
 
                 <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                <div class="order-2 lg:col-span-5 custom-card p-4">
+                <div id="registerManager" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="registerManagerTitle">
+                <div class="custom-card p-4 w-full max-w-3xl max-h-[90vh] overflow-y-auto">
                     <div class="flex items-center justify-between gap-3">
                         <div>
-                            <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2"><i class="fa-solid fa-cash-register text-emerald-600"></i> Cajas seguras</h3>
+                            <h3 id="registerManagerTitle" class="font-bold text-slate-900 text-sm flex items-center gap-2"><i class="fa-solid fa-cash-register text-emerald-600"></i> Cajas seguras</h3>
                             <p class="text-[11px] text-slate-500 mt-1">Las tres cajas se abren y cierran juntas.</p>
+                            <p class="text-[11px] text-slate-500 mt-1">El saldo inicial sugerido es el saldo calculado del último cierre y se puede modificar.</p>
                         </div>
+                        <button type="button" onclick="closeRegisterManager()" aria-label="Cerrar gestión de cajas" class="p-2 text-slate-500"><i class="fa-solid fa-xmark"></i></button>
                     </div>
                     <div class="flex flex-wrap gap-2 mt-4">
                         <button id="openAllRegistersButton" onclick="openAllSecureRegisters()" class="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold px-4 py-2.5 rounded-xl text-xs" disabled>Abrir las 3 cajas</button>
@@ -339,6 +366,7 @@
                         </div>
                     </div>
                     <div id="cashRegisterSummary" class="grid grid-cols-1 gap-2 mt-4 text-xs"></div>
+                </div>
                 </div>
 
                 <!-- Main Charts & Recent Activity Grid -->
@@ -580,6 +608,37 @@
                             <i class="fa-solid fa-tags"></i> Categorías
                         </button>
                     </div>
+                </div>
+
+                <div class="custom-card p-4 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 class="font-bold text-slate-900 text-sm">Fallados y regalos / sorteos</h3>
+                            <p class="text-[11px] text-slate-500">Estos movimientos modifican stock, pero no generan ventas ni movimientos de caja.</p>
+                        </div>
+                        <button type="button" onclick="refreshStockManagement()" class="text-xs font-bold text-emerald-700 underline">Actualizar</button>
+                    </div>
+                    <form id="stockWithdrawalForm" onsubmit="submitStockWithdrawal(event)" class="flex flex-wrap items-end gap-2 text-xs">
+                        <label class="flex-1 min-w-[12rem]">Producto
+                            <select name="productId" id="stockWithdrawalItem" required class="block w-full mt-1 p-2 border rounded-lg"></select>
+                        </label>
+                        <label>Cantidad
+                            <input name="quantity" type="number" min="1" max="10000" step="1" required class="block w-24 mt-1 p-2 border rounded-lg">
+                        </label>
+                        <label>Motivo
+                            <select name="reason" class="block mt-1 p-2 border rounded-lg">
+                                <option value="defective">Fallado</option>
+                                <option value="gift">Regalo / sorteo</option>
+                            </select>
+                        </label>
+                        <label class="flex-1 min-w-[12rem]">Detalle
+                            <input name="note" required maxlength="500" placeholder="Falla o motivo del regalo" class="block w-full mt-1 p-2 border rounded-lg">
+                        </label>
+                        <button class="bg-emerald-600 text-white font-bold px-3 py-2 rounded-lg">Registrar salida</button>
+                    </form>
+                    <p id="stockManagementStatus" class="text-xs text-slate-500" aria-live="polite">Consultando productos fallados…</p>
+                    <button id="retryStockOperation" type="button" onclick="retryStockOperation()" class="hidden bg-amber-600 text-white font-bold px-3 py-2 rounded-lg text-xs">Reintentar movimiento pendiente</button>
+                    <div id="defectiveStockList" class="space-y-2"></div>
                 </div>
 
                 <!-- Products Data Table -->

@@ -49,7 +49,10 @@ test('el dashboard presenta acceso destacado a venta y tarjetas de cajas seguras
     assert.match(html, /custom-card bg-purple-50\/50[^>]*>[\s\S]*?id="cardRegisterStatus"/);
     assert.match(html, /id="cashRegisterSummary"/);
     assert.doesNotMatch(html, /<details class="mt-2">[\s\S]*?id="openAllRegistersButton"/);
-    assert.match(html, /order-2 lg:col-span-5 custom-card p-4/);
+    const cards = html.slice(html.indexOf('<!-- Top Key Metrics Cards -->'), html.indexOf('<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">'));
+    assert.match(cards, /Cotizar Canje[\s\S]*?id="cashRegisterCardStatus"[\s\S]*?id="transferRegisterCardStatus"[\s\S]*?id="cardRegisterCardStatus"/);
+    assert.equal((cards.match(/onclick="openRegisterManager\(\)"/g) || []).length, 3);
+    assert.match(html, /id="registerManager"[^>]*role="dialog"/);
     assert.match(html, /order-3 lg:col-span-5 custom-card p-5[\s\S]*?Productos con Stock Crítico/);
     assert.match(html, /order-1 lg:col-span-7 lg:row-span-2 custom-card/);
     assert.match(html, /id="view-dashboard"[\s\S]*?Cotizar Canje[\s\S]*?Consultar tabla actualizada de iPhone/);
