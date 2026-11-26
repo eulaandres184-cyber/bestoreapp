@@ -295,6 +295,38 @@
                     </button>
                 </div>
 
+                <div id="stockManagementCard" class="custom-card p-4 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 class="font-bold text-slate-900 text-sm">Fallados y regalos / sorteos</h3>
+                            <p class="text-[11px] text-slate-500">Para productos probados o regalos, registrá una salida que descuenta stock sin generar ventas ni movimientos de caja.</p>
+                            <p class="text-[11px] text-slate-500">Para productos ya vendidos, registrá la devolución desde el historial de ventas y elegí «Apartar como fallado»; no uses esta salida.</p>
+                        </div>
+                        <button type="button" onclick="refreshStockManagement()" class="text-xs font-bold text-emerald-700 underline">Actualizar</button>
+                    </div>
+                    <form id="stockWithdrawalForm" onsubmit="submitStockWithdrawal(event)" class="flex flex-wrap items-end gap-2 text-xs">
+                        <label class="flex-1 min-w-[12rem]">Producto
+                            <select name="productId" id="stockWithdrawalItem" required class="block w-full mt-1 p-2 border rounded-lg"></select>
+                        </label>
+                        <label>Cantidad
+                            <input name="quantity" type="number" min="1" max="10000" step="1" required class="block w-24 mt-1 p-2 border rounded-lg">
+                        </label>
+                        <label>Motivo
+                            <select name="reason" class="block mt-1 p-2 border rounded-lg">
+                                <option value="defective">Fallado</option>
+                                <option value="gift">Regalo / sorteo</option>
+                            </select>
+                        </label>
+                        <label class="flex-1 min-w-[12rem]">Detalle
+                            <input name="note" required maxlength="500" placeholder="Falla o motivo del regalo" class="block w-full mt-1 p-2 border rounded-lg">
+                        </label>
+                        <button class="bg-emerald-600 text-white font-bold px-3 py-2 rounded-lg">Registrar salida</button>
+                    </form>
+                    <p id="stockManagementStatus" class="text-xs text-slate-500" aria-live="polite">Consultando productos fallados…</p>
+                    <button id="retryStockOperation" type="button" onclick="retryStockOperation()" class="hidden bg-amber-600 text-white font-bold px-3 py-2 rounded-lg text-xs">Reintentar movimiento pendiente</button>
+                    <div id="defectiveStockList" class="space-y-2"></div>
+                </div>
+
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     <div id="returnCreditsCard" class="custom-card p-4 space-y-3">
                         <div class="flex flex-wrap justify-between items-center gap-2">
@@ -608,37 +640,6 @@
                             <i class="fa-solid fa-tags"></i> Categorías
                         </button>
                     </div>
-                </div>
-
-                <div class="custom-card p-4 space-y-3">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                            <h3 class="font-bold text-slate-900 text-sm">Fallados y regalos / sorteos</h3>
-                            <p class="text-[11px] text-slate-500">Estos movimientos modifican stock, pero no generan ventas ni movimientos de caja.</p>
-                        </div>
-                        <button type="button" onclick="refreshStockManagement()" class="text-xs font-bold text-emerald-700 underline">Actualizar</button>
-                    </div>
-                    <form id="stockWithdrawalForm" onsubmit="submitStockWithdrawal(event)" class="flex flex-wrap items-end gap-2 text-xs">
-                        <label class="flex-1 min-w-[12rem]">Producto
-                            <select name="productId" id="stockWithdrawalItem" required class="block w-full mt-1 p-2 border rounded-lg"></select>
-                        </label>
-                        <label>Cantidad
-                            <input name="quantity" type="number" min="1" max="10000" step="1" required class="block w-24 mt-1 p-2 border rounded-lg">
-                        </label>
-                        <label>Motivo
-                            <select name="reason" class="block mt-1 p-2 border rounded-lg">
-                                <option value="defective">Fallado</option>
-                                <option value="gift">Regalo / sorteo</option>
-                            </select>
-                        </label>
-                        <label class="flex-1 min-w-[12rem]">Detalle
-                            <input name="note" required maxlength="500" placeholder="Falla o motivo del regalo" class="block w-full mt-1 p-2 border rounded-lg">
-                        </label>
-                        <button class="bg-emerald-600 text-white font-bold px-3 py-2 rounded-lg">Registrar salida</button>
-                    </form>
-                    <p id="stockManagementStatus" class="text-xs text-slate-500" aria-live="polite">Consultando productos fallados…</p>
-                    <button id="retryStockOperation" type="button" onclick="retryStockOperation()" class="hidden bg-amber-600 text-white font-bold px-3 py-2 rounded-lg text-xs">Reintentar movimiento pendiente</button>
-                    <div id="defectiveStockList" class="space-y-2"></div>
                 </div>
 
                 <!-- Products Data Table -->

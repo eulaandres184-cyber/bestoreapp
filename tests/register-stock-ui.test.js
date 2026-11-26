@@ -20,6 +20,7 @@ function createApp() {
             removeItem(key) { stored.delete(key); }
         },
         document: {
+            querySelectorAll() { return []; },
             getElementById(id) {
                 if (!elements.has(id)) elements.set(id, {
                     innerHTML: '', textContent: '', value: '', disabled: false,
@@ -35,6 +36,36 @@ function createApp() {
     context.isAdmin = () => true;
     return { context, elements, stored };
 }
+
+test('la gestión de fallados está en el dashboard y explica cómo registrar productos vendidos', () => {
+    const html = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
+    const dashboard = html.match(/<section id="view-dashboard"[\s\S]*?<\/section>/)[0];
+    const inventory = html.match(/<section id="view-inventory-acc"[\s\S]*?<\/section>/)[0];
+    const categories = html.match(/<section id="view-categories"[\s\S]*?<\/section>/)[0];
+    for (const id of ['stockManagementCard', 'stockWithdrawalForm', 'defectiveStockList', 'retryStockOperation']) {
+        assert.match(dashboard, new RegExp(`id="${id}"`));
+        assert.doesNotMatch(inventory, new RegExp(`id="${id}"`));
+        assert.doesNotMatch(categories, new RegExp(`id="${id}"`));
+        assert.equal((html.match(new RegExp(`id="${id}"`, 'g')) || []).length, 1);
+    }
+    assert.match(dashboard, /productos probados[\s\S]*descuenta stock/);
+    assert.match(dashboard, /productos ya vendidos[\s\S]*historial de ventas[\s\S]*Apartar como fallado/);
+});
+
+test('la gestión de fallados se actualiza al entrar al dashboard y conserva la actualización del inventario', () => {
+    const { context } = createApp();
+    let refreshes = 0;
+    context.refreshStockManagement = () => { refreshes++; };
+    context.renderDashboard = () => {};
+    context.refreshSalesSummary = () => {};
+    context.refreshSecureRegisters = async () => {};
+    context.refreshCustomerDebts = () => {};
+    context.refreshReturnCredits = () => {};
+    context.switchTab('inventory-acc');
+    assert.equal(refreshes, 1);
+    context.switchTab('dashboard');
+    assert.equal(refreshes, 2);
+});
 
 test('las tarjetas y apertura sugieren el saldo calculado del último cierre, no el conteo', async () => {
     const { context, elements } = createApp();

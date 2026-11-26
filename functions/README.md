@@ -32,8 +32,10 @@ controlado de los clientes anteriores.
   disponible. El resumen de ventas del día es orientativo y no es el saldo
   de caja.
 - `recordStockWithdrawal`, `listDefectiveStock` y `resolveDefectiveStock`:
-  administradores y vendedores pueden registrar salidas de accesorios por
-  fallas o regalos/sorteos con cantidad y detalle. Los fallados quedan
+  desde el dashboard, administradores y vendedores pueden registrar salidas
+  de accesorios del stock por fallas o regalos/sorteos con cantidad y detalle.
+  Los productos ya vendidos se apartan como fallados mediante una devolución
+  del ticket desde el historial, sin volver a descontar stock. Los fallados quedan
   apartados, fuera del stock vendible, hasta devolver todas las unidades del
   registro al stock o darlas de baja; los regalos son bajas definitivas.
   Ambas acciones conservan auditoría y no generan ventas ni movimientos de
@@ -129,7 +131,7 @@ controlado de los clientes anteriores.
   corriente.
 - Devoluciones con saldo a favor: desde el historial, un administrador
   selecciona accesorios y registra motivo, cliente, cantidades y reposición
-  opcional o los aparta como fallados para su seguimiento en inventario.
+  opcional o los aparta como fallados para su seguimiento en el dashboard.
   Registrar la devolución sigue requiriendo permisos de administrador; luego
   un administrador o vendedor puede resolver los fallados. La app usa
   `createReturnCreditWithDefectiveStock` cuando hay fallados, para evitar que

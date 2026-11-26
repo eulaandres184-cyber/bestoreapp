@@ -664,6 +664,7 @@ let IPHONE_TRADE_IN_RATES = [];
                 refreshSecureRegisters().catch(error => console.error('No se pudo actualizar el estado de las cajas:', error));
                 refreshCustomerDebts();
                 refreshReturnCredits();
+                refreshStockManagement();
             } else if (tabId === 'pos') {
                 renderPOSItemsGrid();
             } else if (tabId === 'inventory-acc') {
@@ -2218,7 +2219,7 @@ let IPHONE_TRADE_IN_RATES = [];
                 if (['failed-precondition', 'invalid-argument', 'not-found', 'permission-denied'].includes(code)) {
                     localStorage.removeItem(stockPendingKey());
                 }
-                showToast(error.message || 'No se confirmó el movimiento. Reinténtalo desde inventario.');
+                showToast(error.message || 'No se confirmó el movimiento. Reinténtalo desde el dashboard.');
             } finally {
                 stockOperationInProgress = false;
                 await refreshStockManagement();
